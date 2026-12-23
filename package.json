@@ -1,0 +1,8 @@
+{
+  "name": "family-tree",
+  "private": true,
+  "description": "Family tree website. Dependencies are only used by the serverless functions in /api.",
+  "dependencies": {
+    "@vercel/blob": "^2.5.0"
+  }
+}
