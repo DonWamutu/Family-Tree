@@ -61,10 +61,15 @@ async function persistAll() {
       return;
     }
     if (!res.ok) {
-      alert("That change could not be saved to the database. Please check your connection and try again.");
+      let detail = "";
+      try { detail = (await res.json()).error || ""; } catch (e) { /* not JSON */ }
+      if (res.status === 413) {
+        detail = "Too much photo data is still stored inside the main record. Reopen Edit Tree and let the photo move finish.";
+      }
+      alert(`That change could not be saved (error ${res.status}). ${detail}`.trim());
     }
   } catch (err) {
-    alert("That change could not be saved to the database. Please check your connection and try again.");
+    alert("That change could not be saved because the server could not be reached. Please check your connection and try again.");
   }
 }
 
@@ -167,7 +172,10 @@ function showStatus(text) {
   toast.hidden = !text;
 }
 
+let lastUploadError = "";
+
 async function uploadPhoto(dataUrl) {
+  lastUploadError = "";
   try {
     const res = await fetch("/api/photo", {
       method: "POST",
@@ -182,9 +190,11 @@ async function uploadPhoto(dataUrl) {
       logOutAdmin();
       return null;
     }
-    const result = await res.json();
+    const result = await res.json().catch(() => ({}));
+    if (!result.url) lastUploadError = result.error || `The server answered with error ${res.status}.`;
     return result.url || null;
   } catch (err) {
+    lastUploadError = "The server could not be reached.";
     return null;
   }
 }
@@ -199,7 +209,7 @@ async function uploadFiles(files) {
     if (url) {
       urls.push(url);
     } else {
-      alert(`Photo ${i + 1} could not be uploaded. Please check your connection and try again.`);
+      alert(`Photo ${i + 1} could not be uploaded. ${lastUploadError}`);
     }
   }
   showStatus("");
@@ -243,16 +253,21 @@ async function moveInlinePhotosToStorage() {
   if (holders.length === 0) return;
 
   let moved = 0;
+  let failed = 0;
+  let failReason = "";
   for (let i = 0; i < holders.length; i++) {
     showStatus(`Moving existing photos to storage (${i + 1} of ${holders.length})\u2026`);
     const h = holders[i];
     const current = h.photo ? h.photo.image : h.list[h.index];
     const url = await uploadPhoto(current);
-    if (!url) continue;
+    if (!url) { failed++; failReason = lastUploadError; continue; }
     if (h.photo) h.photo.image = url; else h.list[h.index] = url;
     moved++;
   }
   showStatus("");
+  if (failed > 0) {
+    alert(`${failed} existing photo(s) could not be moved to storage, so they were left unchanged. Reason: ${failReason}`);
+  }
   if (moved > 0) {
     await persistAll();
     render();
