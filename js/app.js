@@ -1,12 +1,13 @@
 /* ============================================================
    STATE
    ============================================================ */
-const STORAGE_KEY = "familyTreeData_v1";
-const META_KEY = "familyTreeMeta_v1";
+const ADMIN_PASSWORD_KEY = "familyTreeAdminPassword_v1"; // cached locally after a correct login
 
-let data = loadData();
-let meta = loadMeta();
+let data = null;
+let meta = { title: "The Family Tree", subtitle: "Four generations, one root." };
 let editMode = false;
+let adminPassword = localStorage.getItem(ADMIN_PASSWORD_KEY) || null;
+let isAdmin = Boolean(adminPassword);
 
 // Which person's photos the Photo Manager modal is currently showing.
 let managedPerson = null;
@@ -17,18 +18,54 @@ let lightboxIndex = 0;
 let lightboxCaptionBase = "";
 
 /* ============================================================
-   PERSISTENCE
+   REMOTE DATA (the shared database — every visitor sees the same data)
    ============================================================ */
-function loadData() {
-  let d;
+async function fetchRemoteData() {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    d = raw ? JSON.parse(raw) : structuredClone(DEFAULT_DATA);
-  } catch (e) {
-    d = structuredClone(DEFAULT_DATA);
+    const res = await fetch("/api/data");
+    const payload = await res.json();
+    if (payload && payload.data) {
+      migrateData(payload.data);
+      return {
+        data: payload.data,
+        meta: payload.meta || { title: "The Family Tree", subtitle: "Four generations, one root." }
+      };
+    }
+  } catch (err) {
+    console.error("Could not reach the database, showing the starting data instead.", err);
   }
-  migrateData(d);
-  return d;
+  // Nothing saved yet, or the database couldn't be reached — fall back to
+  // the built-in starting data so the page still works.
+  const fallback = structuredClone(DEFAULT_DATA);
+  migrateData(fallback);
+  return {
+    data: fallback,
+    meta: { title: "The Family Tree", subtitle: "Four generations, one root." }
+  };
+}
+
+async function persistAll() {
+  if (!adminPassword) return; // only admins can write, and only while logged in
+  try {
+    const res = await fetch("/api/data", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${adminPassword}`
+      },
+      body: JSON.stringify({ data, meta })
+    });
+    if (res.status === 401) {
+      alert("Your admin session isn't valid anymore — please log in again from Site Admin.");
+      logOutAdmin();
+      return;
+    }
+    if (!res.ok) {
+      alert("That change could not be saved to the database. Please check your connection and try again.");
+    }
+  } catch (err) {
+    alert("That change could not be saved to the database. Please check your connection and try again.");
+  }
 }
 
 // Upgrades older saved data (a single "image" string per person) to the
@@ -61,22 +98,6 @@ function migrateData(d) {
   if (!Array.isArray(d.familyPhotos)) d.familyPhotos = [];
 }
 
-function loadMeta() {
-  try {
-    const raw = localStorage.getItem(META_KEY);
-    if (raw) return JSON.parse(raw);
-  } catch (e) { /* ignore */ }
-  return { title: "John Wamutu (Kahungura) Family Tree", subtitle: "Family" };
-}
-
-function saveData() {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
-}
-
-function saveMeta() {
-  localStorage.setItem(META_KEY, JSON.stringify(meta));
-}
-
 /* ============================================================
    HELPERS
    ============================================================ */
@@ -101,8 +122,8 @@ function el(tag, className, text) {
 /* ============================================================
    IMAGE RESIZING (shared by person photos and family album photos)
    ============================================================ */
-const MAX_DIMENSION = 640;
-const JPEG_QUALITY = 0.85;
+const MAX_DIMENSION = 1000;
+const JPEG_QUALITY = 0.82;
 
 function resizeImageFile(file) {
   return new Promise((resolve) => {
@@ -128,6 +149,114 @@ function resizeImageFile(file) {
     };
     reader.readAsDataURL(file);
   });
+}
+
+/* ============================================================
+   PHOTO STORAGE (each photo is saved as its own file-like record,
+   so the main family data stays small and uploads never need any
+   source code changes)
+   ============================================================ */
+function showStatus(text) {
+  let toast = document.getElementById("status-toast");
+  if (!toast) {
+    toast = el("div", "status-toast");
+    toast.id = "status-toast";
+    document.body.appendChild(toast);
+  }
+  toast.textContent = text;
+  toast.hidden = !text;
+}
+
+async function uploadPhoto(dataUrl) {
+  try {
+    const res = await fetch("/api/photo", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${adminPassword}`
+      },
+      body: JSON.stringify({ image: dataUrl })
+    });
+    if (res.status === 401) {
+      alert("Your admin session isn't valid anymore. Please log in again from Site Admin.");
+      logOutAdmin();
+      return null;
+    }
+    const result = await res.json();
+    return result.url || null;
+  } catch (err) {
+    return null;
+  }
+}
+
+// Reads, resizes and uploads a list of files; returns the stored URLs.
+async function uploadFiles(files) {
+  const urls = [];
+  for (let i = 0; i < files.length; i++) {
+    showStatus(`Uploading photo ${i + 1} of ${files.length}\u2026`);
+    const dataUrl = await resizeImageFile(files[i]);
+    const url = await uploadPhoto(dataUrl);
+    if (url) {
+      urls.push(url);
+    } else {
+      alert(`Photo ${i + 1} could not be uploaded. Please check your connection and try again.`);
+    }
+  }
+  showStatus("");
+  return urls;
+}
+
+function deletePhotoFiles(urls) {
+  urls.forEach(url => {
+    if (typeof url !== "string") return;
+    let target = null;
+    if (url.startsWith("/api/photo?id=")) {
+      target = url;
+    } else if (url.startsWith("https://") && url.includes(".blob.vercel-storage.com/")) {
+      target = `/api/photo?url=${encodeURIComponent(url)}`;
+    }
+    if (target) {
+      fetch(target, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${adminPassword}` }
+      }).catch(() => {});
+    }
+  });
+}
+
+// One-time tidy up: older photos were stored inside the main data. Move
+// each one into its own record the first time the admin opens Edit Tree.
+async function moveInlinePhotosToStorage() {
+  const holders = [];
+  const collect = (person) => {
+    if (!person) return;
+    (person.images || []).forEach((src, i) => {
+      if (typeof src === "string" && src.startsWith("data:")) holders.push({ list: person.images, index: i });
+    });
+  };
+  collect(data.grandparents.father);
+  collect(data.grandparents.mother);
+  data.children.forEach(c => { collect(c); c.children.forEach(collect); });
+  data.familyPhotos.forEach((p, i) => {
+    if (typeof p.image === "string" && p.image.startsWith("data:")) holders.push({ photo: p });
+  });
+  if (holders.length === 0) return;
+
+  let moved = 0;
+  for (let i = 0; i < holders.length; i++) {
+    showStatus(`Moving existing photos to storage (${i + 1} of ${holders.length})\u2026`);
+    const h = holders[i];
+    const current = h.photo ? h.photo.image : h.list[h.index];
+    const url = await uploadPhoto(current);
+    if (!url) continue;
+    if (h.photo) h.photo.image = url; else h.list[h.index] = url;
+    moved++;
+  }
+  showStatus("");
+  if (moved > 0) {
+    await persistAll();
+    render();
+  }
 }
 
 /* ============================================================
@@ -166,7 +295,7 @@ function renderName(person) {
     const value = name.textContent.trim() || "Unnamed";
     person.name = value;
     name.textContent = value;
-    saveData();
+    persistAll();
   });
   name.addEventListener("keydown", (e) => {
     if (e.key === "Enter") { e.preventDefault(); name.blur(); }
@@ -207,8 +336,9 @@ function renderGrandchild(gc, parentChild) {
   const removeBtn = el("button", "remove-btn", "Remove");
   removeBtn.addEventListener("click", () => {
     if (!confirm(`Remove ${gc.name || "this person"} from the tree?`)) return;
+    deletePhotoFiles(gc.images || []);
     parentChild.children = parentChild.children.filter(x => x.id !== gc.id);
-    saveData();
+    persistAll();
     render();
   });
   wrap.appendChild(removeBtn);
@@ -231,8 +361,9 @@ function renderFamilyBranches() {
     const removeChildBtn = el("button", "remove-btn", "Remove this child & their family");
     removeChildBtn.addEventListener("click", () => {
       if (!confirm(`Remove ${child.name || "this person"} and all of their children from the tree?`)) return;
+      deletePhotoFiles([...(child.images || []), ...child.children.flatMap(g => g.images || [])]);
       data.children = data.children.filter(x => x.id !== child.id);
-      saveData();
+      persistAll();
       render();
     });
     parentRow.appendChild(removeChildBtn);
@@ -249,7 +380,7 @@ function renderFamilyBranches() {
     const addGcBtn = el("button", "add-person-btn", "+ Add child");
     addGcBtn.addEventListener("click", () => {
       child.children.push({ id: uid("p"), name: "New Family Member", images: [] });
-      saveData();
+      persistAll();
       render();
     });
     block.appendChild(addGcBtn);
@@ -262,7 +393,7 @@ function renderFamilyBranches() {
   const addChildBtn = el("button", "btn btn-ghost small", "+ Add another child");
   addChildBtn.addEventListener("click", () => {
     data.children.push({ id: uid("p"), name: "New Family Member", images: [], children: [] });
-    saveData();
+    persistAll();
     render();
   });
   addWrap.appendChild(addChildBtn);
@@ -281,7 +412,7 @@ function renderFamilyPhotosSection() {
   section.appendChild(el("p", "generation-label", "Family Photos"));
 
   if (data.familyPhotos.length === 0) {
-    section.appendChild(el("p", "family-photos-empty", "No photos yet — add some below."));
+    section.appendChild(el("p", "family-photos-empty", "No photos yet \u2014 add some below."));
   }
 
   const grid = el("div", "family-photos-grid");
@@ -302,7 +433,7 @@ function renderFamilyPhotosSection() {
     caption.addEventListener("blur", () => {
       photo.caption = caption.textContent.trim();
       caption.textContent = photo.caption || (editMode ? "Add a caption\u2026" : "");
-      saveData();
+      persistAll();
     });
     caption.addEventListener("keydown", (e) => {
       if (e.key === "Enter") { e.preventDefault(); caption.blur(); }
@@ -312,8 +443,9 @@ function renderFamilyPhotosSection() {
     const removeBtn = el("button", "remove-btn", "Remove");
     removeBtn.addEventListener("click", () => {
       if (!confirm("Remove this photo from the family album?")) return;
+      deletePhotoFiles([photo.image]);
       data.familyPhotos = data.familyPhotos.filter(p => p.id !== photo.id);
-      saveData();
+      persistAll();
       render();
     });
     cell.appendChild(removeBtn);
@@ -335,11 +467,9 @@ document.getElementById("family-photo-file").addEventListener("change", async (e
   const files = Array.from(e.target.files);
   e.target.value = "";
   if (!files.length) return;
-  for (const file of files) {
-    const dataUrl = await resizeImageFile(file);
-    data.familyPhotos.push({ id: uid("fp"), image: dataUrl, caption: "" });
-  }
-  saveData();
+  const urls = await uploadFiles(files);
+  urls.forEach(url => data.familyPhotos.push({ id: uid("fp"), image: url, caption: "" }));
+  if (urls.length) await persistAll();
   render();
 });
 
@@ -349,6 +479,12 @@ document.getElementById("family-photo-file").addEventListener("change", async (e
 function render() {
   const root = document.getElementById("tree-root");
   root.innerHTML = "";
+
+  if (!data) {
+    root.appendChild(el("p", "loading-message", "Loading the family tree\u2026"));
+    return;
+  }
+
   root.appendChild(renderGrandparents());
   root.appendChild(renderFamilyBranches());
 
@@ -371,12 +507,12 @@ function render() {
 document.getElementById("site-title").addEventListener("blur", (e) => {
   meta.title = e.target.textContent.trim() || "The Family Tree";
   e.target.textContent = meta.title;
-  saveMeta();
+  persistAll();
 });
 document.getElementById("site-subtitle").addEventListener("blur", (e) => {
   meta.subtitle = e.target.textContent.trim() || "";
   e.target.textContent = meta.subtitle;
-  saveMeta();
+  persistAll();
 });
 
 /* ============================================================
@@ -467,7 +603,7 @@ function renderPhotoManagerGrid() {
       coverBtn.addEventListener("click", () => {
         managedPerson.images.splice(idx, 1);
         managedPerson.images.unshift(src);
-        saveData();
+        persistAll();
         renderPhotoManagerGrid();
         render();
       });
@@ -477,8 +613,9 @@ function renderPhotoManagerGrid() {
     const removeBtn = el("button", "manager-btn danger", "Remove");
     removeBtn.addEventListener("click", () => {
       if (!confirm("Remove this photo?")) return;
+      deletePhotoFiles([src]);
       managedPerson.images.splice(idx, 1);
-      saveData();
+      persistAll();
       renderPhotoManagerGrid();
       render();
     });
@@ -499,11 +636,9 @@ document.getElementById("photo-file").addEventListener("change", async (e) => {
   const files = Array.from(e.target.files);
   e.target.value = "";
   if (!files.length || !managedPerson) return;
-  for (const file of files) {
-    const dataUrl = await resizeImageFile(file);
-    managedPerson.images.push(dataUrl);
-  }
-  saveData();
+  const urls = await uploadFiles(files);
+  urls.forEach(url => managedPerson.images.push(url));
+  if (urls.length) await persistAll();
   renderPhotoManagerGrid();
   render();
 });
@@ -511,17 +646,13 @@ document.getElementById("photo-file").addEventListener("change", async (e) => {
 /* ============================================================
    ADMIN ACCESS
    ------------------------------------------------------------
-   This is a light deterrent, not real security: anyone who reads
-   this file can see the password. It's meant to stop family
-   members from casually clicking into edit mode by accident, not
-   to protect against someone determined to look at the source.
-   Change the password below to something only you know.
+   The password is now checked on the server (/api/verify), against
+   the ADMIN_PASSWORD environment variable in your Vercel project —
+   it no longer appears anywhere in this file or in the repository.
+   After a correct login, the password is cached in this browser's
+   local storage so you don't have to re-enter it every visit; it's
+   sent with each save so the server can confirm you're still you.
    ============================================================ */
-const ADMIN_PASSWORD = "familytree2026";
-const ADMIN_KEY = "familyTreeIsAdmin_v1";
-
-let isAdmin = localStorage.getItem(ADMIN_KEY) === "true";
-
 const adminToolbar = document.getElementById("admin-toolbar");
 const adminLink = document.getElementById("admin-link");
 const editToggle = document.getElementById("edit-toggle");
@@ -532,26 +663,46 @@ function applyAdminVisibility() {
   adminLink.textContent = isAdmin ? "Log Out of Admin" : "Site Admin";
 }
 
-adminLink.addEventListener("click", () => {
+function logOutAdmin() {
+  isAdmin = false;
+  editMode = false;
+  adminPassword = null;
+  localStorage.removeItem(ADMIN_PASSWORD_KEY);
+  editToggle.textContent = "Edit Tree";
+  editToggle.classList.remove("is-active");
+  editActions.hidden = true;
+  applyAdminVisibility();
+  render();
+}
+
+adminLink.addEventListener("click", async () => {
   if (isAdmin) {
-    isAdmin = false;
-    editMode = false;
-    localStorage.removeItem(ADMIN_KEY);
-    editToggle.textContent = "Edit Tree";
-    editToggle.classList.remove("is-active");
-    editActions.hidden = true;
-    applyAdminVisibility();
-    render();
+    logOutAdmin();
     return;
   }
   const attempt = prompt("Enter the admin password to edit the tree:");
   if (attempt === null) return;
-  if (attempt === ADMIN_PASSWORD) {
-    isAdmin = true;
-    localStorage.setItem(ADMIN_KEY, "true");
-    applyAdminVisibility();
-  } else {
-    alert("That password isn't right.");
+
+  adminLink.disabled = true;
+  try {
+    const res = await fetch("/api/verify", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ password: attempt })
+    });
+    const result = await res.json();
+    if (result.ok) {
+      isAdmin = true;
+      adminPassword = attempt;
+      localStorage.setItem(ADMIN_PASSWORD_KEY, attempt);
+      applyAdminVisibility();
+    } else {
+      alert("That password isn't right.");
+    }
+  } catch (err) {
+    alert("Couldn't reach the server to check that password. Please try again.");
+  } finally {
+    adminLink.disabled = false;
   }
 });
 
@@ -566,22 +717,22 @@ editToggle.addEventListener("click", () => {
   editToggle.classList.toggle("is-active", editMode);
   editActions.hidden = !editMode;
   render();
+  if (editMode) moveInlinePhotosToStorage();
 });
 
 /* ============================================================
-   DOWNLOAD data.js (ready to drop straight into GitHub)
+   DOWNLOAD data.js (an optional local backup, not required for
+   day-to-day use anymore now that changes save automatically)
    ============================================================ */
 document.getElementById("download-datajs-btn").addEventListener("click", () => {
   const fileContent = `/* ============================================================
-   DEFAULT FAMILY DATA
+   BACKUP FAMILY DATA
    ------------------------------------------------------------
-   Generated from the live site's Edit Tree mode via "Download
-   data.js". To make these changes visible to every visitor:
-
-   1. Go to your GitHub repository.
-   2. Open the "js" folder, then click "Add file" -> "Upload files".
-   3. Drag this data.js file in (it will replace the existing one).
-   4. Commit the change. Vercel will redeploy automatically.
+   Downloaded from Edit Tree mode as a safety-net snapshot. Since
+   changes now save automatically to the shared database, you do
+   NOT need to upload this anywhere for normal use. Keep it as a
+   backup, or use it to reset the starting data in js/data.js if
+   you ever want to change what a brand-new database starts from.
    ============================================================ */
 
 const DEFAULT_DATA = ${JSON.stringify(data, null, 2)};
@@ -627,10 +778,9 @@ document.getElementById("import-file").addEventListener("change", (e) => {
       data = payload.data;
       migrateData(data);
       meta = payload.meta || meta;
-      saveData();
-      saveMeta();
+      persistAll();
       render();
-      alert("Family tree data imported successfully.");
+      alert("Family tree data imported and saved to the database for everyone.");
     } catch (err) {
       alert("Could not import this file: " + err.message);
     }
@@ -639,15 +789,23 @@ document.getElementById("import-file").addEventListener("change", (e) => {
 });
 
 document.getElementById("reset-btn").addEventListener("click", () => {
-  if (!confirm("This will erase all edits saved in this browser and restore the original names and photos. Continue?")) return;
-  localStorage.removeItem(STORAGE_KEY);
-  localStorage.removeItem(META_KEY);
+  if (!confirm("This will erase the data saved in the shared database for EVERYONE and restore the original starting names and photos. Continue?")) return;
   data = structuredClone(DEFAULT_DATA);
+  migrateData(data);
   meta = { title: "The Family Tree", subtitle: "Four generations, one root." };
+  persistAll();
   render();
 });
 
 /* ============================================================
    INIT
    ============================================================ */
-render();
+async function init() {
+  render(); // shows the loading message immediately
+  const loaded = await fetchRemoteData();
+  data = loaded.data;
+  meta = loaded.meta;
+  render();
+}
+
+init();
