@@ -19,8 +19,19 @@
    any source code to add pictures.
    ============================================================ */
 
-const REDIS_URL = process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL;
-const REDIS_TOKEN = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN;
+function findEnv(pattern) {
+  const key = Object.keys(process.env).find(k => pattern.test(k) && process.env[k]);
+  return key ? process.env[key] : undefined;
+}
+
+const REDIS_URL =
+  process.env.KV_REST_API_URL ||
+  process.env.UPSTASH_REDIS_REST_URL ||
+  findEnv(/(_REST_API_URL|REDIS_REST_URL)$/);
+const REDIS_TOKEN =
+  process.env.KV_REST_API_TOKEN ||
+  process.env.UPSTASH_REDIS_REST_TOKEN ||
+  findEnv(/(_REST_API_TOKEN|REDIS_REST_TOKEN)$/);
 
 const BLOB_TOKEN = process.env.BLOB_READ_WRITE_TOKEN;
 const MAX_DATA_URL_LENGTH = 3 * 1024 * 1024; // roughly 2.2 MB of image, far above a resized photo

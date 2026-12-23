@@ -15,8 +15,19 @@
            against anything written in this file.
    ============================================================ */
 
-const REDIS_URL = process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL;
-const REDIS_TOKEN = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN;
+function findEnv(pattern) {
+  const key = Object.keys(process.env).find(k => pattern.test(k) && process.env[k]);
+  return key ? process.env[key] : undefined;
+}
+
+const REDIS_URL =
+  process.env.KV_REST_API_URL ||
+  process.env.UPSTASH_REDIS_REST_URL ||
+  findEnv(/(_REST_API_URL|REDIS_REST_URL)$/);
+const REDIS_TOKEN =
+  process.env.KV_REST_API_TOKEN ||
+  process.env.UPSTASH_REDIS_REST_TOKEN ||
+  findEnv(/(_REST_API_TOKEN|REDIS_REST_TOKEN)$/);
 const DATA_KEY = "familyTreeData";
 
 async function redisGet(key) {
