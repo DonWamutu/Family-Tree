@@ -81,7 +81,7 @@ module.exports = async (req, res) => {
       if (!ok) throw new Error("Redis SET did not return OK");
       res.status(200).json({ ok: true });
     } catch (err) {
-      res.status(500).json({ error: "Could not save to the database." });
+      res.status(500).json({ error: "Could not save to the database: " + (err && err.message ? err.message : "unknown error") });
     }
     return;
   }

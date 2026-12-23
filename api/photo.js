@@ -139,6 +139,6 @@ module.exports = async (req, res) => {
 
     res.status(405).json({ error: "Method not allowed" });
   } catch (err) {
-    res.status(500).json({ error: "Photo storage failed." });
+    res.status(500).json({ error: "Photo storage failed: " + (err && err.message ? err.message : "unknown error") });
   }
 };
